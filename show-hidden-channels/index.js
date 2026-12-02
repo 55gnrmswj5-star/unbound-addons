@@ -40,12 +40,18 @@ function SettingsPanel() {
  *     every piece of metadata the client still has: name/topic when
  *     present, slowmode, bitrate, region, video quality, forum defaults,
  *     and the roles/users the channel's permission overwrites grant access
- *     to). Like the original's HiddenChannelLockScreen, the lock screen
- *     REPLACES the chat screen's content: the open itself is left alone.
- *     Blocking the open instead (dropping CHANNEL_SELECT, or rewriting it
- *     into a re-selection) fought the navigation sync layer on the
- *     channel_list_v2 builds and looped it into React's "Maximum update
- *     depth exceeded" crash, so that approach is deliberately not used.
+ *     to). The open itself is never interfered with — three attempts at
+ *     that (dropping CHANNEL_SELECT, rewriting it into a re-selection,
+ *     replacing the chat screen's content) all ended in the navigation
+ *     sync layer looping into React's "Maximum update depth exceeded"
+ *     crash on the channel_list_v2 builds. The remaining trigger was the
+ *     can() lie itself: once a hidden channel is SELECTED, its chat
+ *     screen mounts and takes the full "accessible channel" path for a
+ *     record that cannot support it, and the screen's store listeners
+ *     loop. So the lie is scoped to the list: can() answers truthfully
+ *     for whichever channel is currently selected, letting the screen
+ *     render Discord's own designed no-access state, and the lock screen
+ *     is shown as a dialog over it, after the navigation has settled.
  *  3. Hidden voice/stage channels are never joined; a dialog shows
  *     instead, like the original. (Voice joins do not drive the chat
  *     navigation, so blocking them is safe.)
@@ -124,6 +130,7 @@ function findStore(name) {
 var ChannelStore = null;
 var GuildStore = null;
 var UserStore = null;
+var SelectedChannelStore = null;
 var PermissionStore = null;
 var originalCan = null;
 /** The unpatched PermissionStore.can, captured before patching. */ function canReal(permission, channel) {
@@ -132,6 +139,13 @@ var originalCan = null;
         return originalCan(permission, channel) === true;
     } catch (unused) {
         return false;
+    }
+}
+/** The channel currently open on screen, if the store resolves. */ function selectedChannelId() {
+    try {
+        return SelectedChannelStore?.getChannelId?.() ?? null;
+    } catch (unused) {
+        return null;
     }
 }
 function resolveChannel(input) {
@@ -299,78 +313,6 @@ function showLockScreen(channel) {
     // No dialog host on this build; the open was still blocked.
     }
 }
-/** The channel a chat-screen component is being rendered for, if any. */ function resolveScreenChannel(props) {
-    try {
-        if (!props || typeof props !== 'object') return null;
-        var candidates = [
-            props.channel,
-            props.route?.params?.channel,
-            props.route?.params,
-            props.navigation?.getState?.()?.routes?.at?.(-1)?.params,
-            props
-        ];
-        for (var candidate of candidates){
-            if (!candidate || typeof candidate !== 'object') continue;
-            if (candidate.guild_id && candidate.type != null && candidate.id) return candidate;
-            var id = candidate.channelId ?? candidate.channel_id;
-            if (typeof id === 'string') {
-                var channel = ChannelStore?.getChannel?.(id);
-                if (channel) return channel;
-            }
-            if (typeof candidate.id === 'string' && candidate.guild_id) {
-                var channel1 = ChannelStore?.getChannel?.(candidate.id);
-                if (channel1) return channel1;
-            }
-        }
-    } catch (unused) {
-    // Unrecognized props shape; render the original screen.
-    }
-    return null;
-}
-/**
- * The lock screen as a rendered view, replacing the chat screen's content
- * for a hidden channel (the desktop original's approach). Returns null when
- * the React Native primitives cannot be resolved on this build.
- */ function renderLockView(channel) {
-    try {
-        var _local_React = unbound.metro.findByProps?.('createElement');
-        var RN = unbound.metro.findByProps?.('View', 'Text', 'ScrollView');
-        if (!_local_React?.createElement || !RN?.View || !RN?.Text) return null;
-        var { title, lines } = lockScreenContent(channel);
-        var body = lines.map((line, index)=>_local_React.createElement(RN.Text, {
-                key: index,
-                style: {
-                    color: '#b5bac1',
-                    fontSize: 14,
-                    lineHeight: 20,
-                    marginTop: index === 0 ? 12 : 2
-                }
-            }, line === '' ? ' ' : line));
-        var content = _local_React.createElement(RN.View, {
-            style: {
-                flex: 1,
-                backgroundColor: '#1a1b1e',
-                padding: 24,
-                justifyContent: 'center'
-            }
-        }, _local_React.createElement(RN.Text, {
-            style: {
-                color: '#f2f3f5',
-                fontSize: 17,
-                fontWeight: '700',
-                textAlign: 'center'
-            }
-        }, `🔒 ${title}`), ...body);
-        return RN.ScrollView ? _local_React.createElement(RN.ScrollView, {
-            style: {
-                flex: 1,
-                backgroundColor: '#1a1b1e'
-            }
-        }, content) : content;
-    } catch (unused) {
-        return null;
-    }
-}
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
@@ -379,6 +321,13 @@ function start() {
     ChannelStore = getStore('Channel');
     GuildStore = getStore('Guild');
     UserStore = getStore('User');
+    SelectedChannelStore = getStore('SelectedChannel') ?? findStore('SelectedChannelStore') ?? (()=>{
+        try {
+            return unbound.metro.findByProps('getChannelId', 'getLastSelectedChannelId');
+        } catch (unused) {
+            return null;
+        }
+    })();
     PermissionStore = getStore('Permission') ?? getStore('PermissionStore') ?? findStore('PermissionStore') ?? (()=>{
         try {
             return unbound.metro.findByProps('can', 'canEveryone');
@@ -389,58 +338,49 @@ function start() {
     if (PermissionStore && typeof PermissionStore.can === 'function') {
         originalCan = PermissionStore.can.bind(PermissionStore);
         // (1) Render hidden channels in the list, like the original's
-        // RenderLevel patches: answer "yes" to the View Channel question.
+        // RenderLevel patches: answer "yes" to the View Channel question —
+        // but ONLY for the list. For whichever channel is currently
+        // selected, answer truthfully: its chat screen is mounted, and the
+        // "yes" lie sends that screen down the full accessible-channel
+        // path for a record that cannot support it, which is what looped
+        // the screen's store listeners in the device's crash reports. With
+        // a truthful answer the screen renders Discord's own no-access
+        // state, a designed state that does not loop.
         unbound.patcher.after(PermissionStore, 'can', (param)=>{
             var { args, result } = param;
             if (result) return result;
             var [permission, channel] = args ?? [];
             if (!isPermission(permission, VIEW_CHANNEL)) return result;
             if (!channel || typeof channel !== 'object' || !channel.guild_id) return result;
+            if (channel.id && channel.id === selectedChannelId()) return result;
             return true;
         });
     }
-    // (2) Text channels: the open is left completely alone — selection and
-    // navigation proceed exactly as Discord intends — and the chat screen's
-    // CONTENT is replaced with the lock screen instead (the desktop
-    // original's approach). Every attempt to interfere with the open
-    // itself (dropping CHANNEL_SELECT in v1.0.0, rewriting it into a
-    // re-selection in v1.0.2) looped this build's navigation sync layer:
-    // the device's crash report shows the setState firing from an effect
-    // cleanup while the chat panel screen unmounted, over and over, until
-    // React aborted with "Maximum update depth exceeded".
+    // (2) Text channels: after a hidden channel has been selected (the
+    // action is observed, never touched), show the lock screen as a
+    // dialog once the navigation has settled. The delay matters: the
+    // dialog is itself presented through the navigation stack, and
+    // presenting it mid-transition was part of the earlier pile-up.
     try {
-        var screenNames = [
-            'ChannelScreen',
-            'ChatScreen',
-            'ChannelChatScreen',
-            'ChatPanelScreen',
-            'ChannelMainScreen',
-            'ChannelChat',
-            'ChatView',
-            'ChannelView'
-        ];
-        for (var name of screenNames){
+        var remove = unbound.flux.onAction?.('CHANNEL_SELECT', (action)=>{
             try {
-                var component = unbound.metro.findByName?.(name);
-                if (!component) continue;
-                unbound.patcher.react.instead(component, (ctx)=>{
+                var channelId = action?.channelId;
+                if (typeof channelId !== 'string') return;
+                setTimeout(()=>{
                     try {
-                        var channel = resolveScreenChannel(ctx.props);
-                        if (channel && isHiddenChannel(channel)) {
-                            var view = renderLockView(channel);
-                            if (view) return view;
-                        }
+                        var channel = ChannelStore?.getChannel?.(channelId);
+                        if (channel && isHiddenChannel(channel)) showLockScreen(channel);
                     } catch (unused) {
-                    // Fall through to the original screen.
+                    // The moment has passed; nothing to show.
                     }
-                    return ctx.original(ctx.props);
-                });
+                }, 400);
             } catch (unused) {
-            // That name is not a patchable component on this build.
+            // Listener errors are logged by the host.
             }
-        }
+        });
+        if (typeof remove === 'function') removeInterceptors.push(remove);
     } catch (unused) {
-    // No screen component found; text opens behave as stock.
+    // onAction unavailable on this build; no dialog for text opens.
     }
     // (3) Voice/stage joins are still blocked outright, with the dialog:
     // joining a voice channel does not drive the chat navigation, so this
@@ -464,8 +404,8 @@ function start() {
             'SELECT_VOICE_CHANNEL'
         ]){
             try {
-                var remove = intercept(type, onVoiceSelect);
-                if (typeof remove === 'function') removeInterceptors.push(remove);
+                var remove1 = intercept(type, onVoiceSelect);
+                if (typeof remove1 === 'function') removeInterceptors.push(remove1);
             } catch (unused) {
             // Unknown action type on this build; ignore.
             }
