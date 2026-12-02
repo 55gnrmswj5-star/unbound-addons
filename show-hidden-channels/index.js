@@ -202,7 +202,21 @@ function computeAllowedAccess(channel) {
         users
     };
 }
+// One tap can reach the lock screen through two paths at once (the flux
+// action interceptor and the module-level select guard), which stacked two
+// identical dialogs on top of each other. Suppress repeats for the same
+// channel inside a short window.
+var lastLockScreen = {
+    id: '',
+    at: 0
+};
 function showLockScreen(channel) {
+    var now = Date.now();
+    if (channel?.id && lastLockScreen.id === channel.id && now - lastLockScreen.at < 2000) return;
+    lastLockScreen = {
+        id: channel?.id ?? '',
+        at: now
+    };
     var typeName = CHANNEL_TYPE_NAMES[channel.type] ?? 'unknown';
     var canView = canReal(VIEW_CHANNEL, channel);
     var isVoiceLike = channel.type === 2 || channel.type === 13;
