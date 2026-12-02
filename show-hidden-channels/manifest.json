@@ -1,0 +1,13 @@
+{
+	"id": "sekken.show-hidden-channels",
+	"name": "Show Hidden Channels",
+	"description": "Shows hidden channels. A full port of Vencord's ShowHiddenChannels for Unbound (study build).",
+	"authors": [
+		{
+			"name": "sekken",
+			"id": "0"
+		}
+	],
+	"version": "1.0.0",
+	"main": "index.js"
+}
