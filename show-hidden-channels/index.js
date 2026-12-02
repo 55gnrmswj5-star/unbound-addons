@@ -118,6 +118,7 @@ function findStore(name) {
 var ChannelStore = null;
 var GuildStore = null;
 var UserStore = null;
+var SelectedChannelStore = null;
 var PermissionStore = null;
 var originalCan = null;
 /** The unpatched PermissionStore.can, captured before patching. */ function canReal(permission, channel) {
@@ -294,6 +295,13 @@ function start() {
     ChannelStore = getStore('Channel');
     GuildStore = getStore('Guild');
     UserStore = getStore('User');
+    SelectedChannelStore = getStore('SelectedChannel') ?? findStore('SelectedChannelStore') ?? (()=>{
+        try {
+            return unbound.metro.findByProps('getChannelId', 'getLastSelectedChannelId');
+        } catch (unused) {
+            return null;
+        }
+    })();
     PermissionStore = getStore('Permission') ?? getStore('PermissionStore') ?? findStore('PermissionStore') ?? (()=>{
         try {
             return unbound.metro.findByProps('can', 'canEveryone');
@@ -316,15 +324,33 @@ function start() {
     }
     // (2)+(3) Intercept channel opens at the Flux layer: a hidden channel
     // never gets selected or joined; the lock screen shows instead.
+    //
+    // Text channels are NOT dropped outright: dropping CHANNEL_SELECT while
+    // the tap also drives the navigation stack left the navigation sync
+    // layer disagreeing with the selection store, which looped setState
+    // until React aborted with "Maximum update depth exceeded" (seen on a
+    // real device, 2026-12-02). Instead the action is rewritten into a
+    // harmless re-selection of the channel that was already open, so the
+    // store and the navigation stay in agreement and only the lock screen
+    // appears. Voice selects do not drive that navigation, so they are
+    // still dropped outright.
     var intercept = unbound.flux.interceptAction;
     if (typeof intercept === 'function') {
         var onSelect = (checkConnect)=>(action)=>{
-                var channel = ChannelStore?.getChannel?.(action?.channelId);
-                if (channel && isHiddenChannel(channel, checkConnect)) {
+                try {
+                    var channel = ChannelStore?.getChannel?.(action?.channelId);
+                    if (!channel || !isHiddenChannel(channel, checkConnect)) return undefined;
                     showLockScreen(channel);
-                    return true; // Drop the action.
+                    if (checkConnect) return true; // Voice/stage: drop.
+                    var fallback = SelectedChannelStore?.getLastSelectedChannelId?.(action?.guildId ?? channel.guild_id);
+                    if (fallback && fallback !== channel.id) {
+                        action.channelId = fallback;
+                        return undefined; // Let the rewritten action through.
+                    }
+                    return true;
+                } catch (unused) {
+                    return true; // Never let a hidden channel open on an error.
                 }
-                return undefined;
             };
         for (var [type, check] of [
             [
@@ -355,11 +381,27 @@ function start() {
             var mod = unbound.metro.findByProps(props);
             if (!mod || typeof mod[method] !== 'function') return;
             unbound.patcher.instead(mod, method, (ctx)=>{
-                var channelId = (ctx.args ?? []).find((a)=>typeof a === 'string' && ChannelStore?.getChannel?.(a));
-                var channel = channelId ? ChannelStore.getChannel(channelId) : null;
-                if (channel && isHiddenChannel(channel, checkConnect)) {
-                    showLockScreen(channel);
-                    return undefined;
+                try {
+                    var args = [
+                        ...ctx.args ?? []
+                    ];
+                    var index = args.findIndex((a)=>typeof a === 'string' && ChannelStore?.getChannel?.(a));
+                    var channel = index >= 0 ? ChannelStore.getChannel(args[index]) : null;
+                    if (channel && isHiddenChannel(channel, checkConnect)) {
+                        showLockScreen(channel);
+                        if (checkConnect) return undefined; // Voice/stage: block.
+                        // Text: re-target the open at the channel already
+                        // selected in this guild (same no-op trick as the
+                        // flux interceptor) instead of blocking outright.
+                        var fallback = SelectedChannelStore?.getLastSelectedChannelId?.(channel.guild_id);
+                        if (fallback && fallback !== channel.id) {
+                            args[index] = fallback;
+                            return ctx.original(...args);
+                        }
+                        return undefined;
+                    }
+                } catch (unused) {
+                // Fall through to the original call.
                 }
                 return ctx.original(...ctx.args);
             });
@@ -385,6 +427,52 @@ function start() {
         } catch (unused) {
         // Read state store not found; unreads stay as they are.
         }
+    }
+    // (5) Some builds filter hidden channels out of the guild channel
+    // store's own list computation, before PermissionStore.can is ever
+    // asked — those channels then never reach the list at all (the desktop
+    // original patches the same layer). Where the store's accessor accepts
+    // an include-hidden flag (desktop-style signature), re-run it with the
+    // flag and keep the flagged result only when it demonstrably contains
+    // more channels; otherwise the original result stands untouched.
+    try {
+        var GuildChannelStore = getStore('GuildChannel') ?? findStore('GuildChannelStore') ?? (()=>{
+            try {
+                return unbound.metro.findByProps('getChannels');
+            } catch (unused) {
+                return null;
+            }
+        })();
+        var channelCount = (value)=>{
+            if (!value) return null;
+            if (typeof value.count === 'number') return value.count;
+            if (Array.isArray(value.records)) return value.records.length;
+            if (Array.isArray(value)) return value.length;
+            if (typeof value === 'object') return Object.keys(value).length;
+            return null;
+        };
+        for (var method of [
+            'getChannels',
+            'getMutableGuildChannels'
+        ]){
+            if (!GuildChannelStore || typeof GuildChannelStore[method] !== 'function') continue;
+            unbound.patcher.after(GuildChannelStore, method, (ctx)=>{
+                try {
+                    if (ctx.args?.[1] === true) return ctx.result;
+                    var flagged = ctx.original(ctx.args?.[0], true);
+                    var flaggedCount = channelCount(flagged);
+                    var normalCount = channelCount(ctx.result);
+                    if (flaggedCount != null && normalCount != null && flaggedCount > normalCount) {
+                        return flagged;
+                    }
+                } catch (unused) {
+                // The flagged call is not supported here; keep the original.
+                }
+                return ctx.result;
+            });
+        }
+    } catch (unused) {
+    // Guild channel store not found; the can() patch alone still applies.
     }
     // Nudge stores so the channel list recomputes with the patches applied.
     try {
